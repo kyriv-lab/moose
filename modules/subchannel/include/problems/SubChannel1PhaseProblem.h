@@ -276,6 +276,10 @@ protected:
   const bool _duct_mesh_exist;
   /// Variable that informs whether we exited external solve with a converged solution or not
   bool _converged;
+  /// Set when the segregated crossflow SNES fails to converge during a transient solve, so
+  /// externalSolve() can report the timestep as failed instead of erroring; a steady solve has
+  /// no timestep to retry, so it still errors immediately
+  bool _crossflow_diverged;
   /// Assembly bulk Reynolds number
   Real _bulk_Re;
   /// Assembly bulk velocity

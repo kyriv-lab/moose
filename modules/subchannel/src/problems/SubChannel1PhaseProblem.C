@@ -2128,7 +2128,19 @@ SubChannel1PhaseProblem::petscSnesSolver(int iblock,
     PetscReal residual_norm;
     LibmeshPetscCall(SNESGetIterationNumber(snes, &iterations));
     LibmeshPetscCall(SNESGetFunctionNorm(snes, &residual_norm));
-    mooseWarning("Crossflow nonlinear solve did not converge: ",
+    // A transient solve can retry this timestep at a smaller dt, so report the failure instead
+    // of erroring; a steady solve has no timestep to retry
+    if (isTransient())
+    {
+      _crossflow_diverged = true;
+      _console << name() << ": Crossflow nonlinear solve did not converge: "
+               << SNESConvergedReasons[reason] << " (" << static_cast<int>(reason) << ") after "
+               << iterations << " iterations; residual norm = " << residual_norm
+               << ". Retrying with a smaller timestep." << std::endl;
+    }
+    else
+      mooseError(name(),
+                 ": Crossflow nonlinear solve did not converge: ",
                  SNESConvergedReasons[reason],
                  " (",
                  static_cast<int>(reason),
@@ -2136,7 +2148,7 @@ SubChannel1PhaseProblem::petscSnesSolver(int iblock,
                  iterations,
                  " iterations; residual norm = ",
                  residual_norm,
-                 ". The crossflow of this iteration is not updated.");
+                 ".");
   }
   LibmeshPetscCall(VecGetArray(x, &xx));
   for (unsigned int i = 0; i < _block_size * _n_gaps; i++)
@@ -2787,6 +2799,7 @@ SubChannel1PhaseProblem::externalSolve()
   _console << "Executing subchannel solver\n";
   _dt = (isTransient() ? dt() : _one);
   _TR = isTransient();
+  _crossflow_diverged = false;
 
   // The subchannel solver hardcodes a first-order backward (implicit) Euler time discretization, so
   // any other time integrator a user selects is silently ignored. Warn once if one is requested.
@@ -2861,14 +2874,14 @@ SubChannel1PhaseProblem::externalSolve()
   if (_P_maxit > 0)
     P_it_max = _P_maxit;
 
-  while ((P_error > _P_tol && P_it < P_it_max))
+  while ((P_error > _P_tol && P_it < P_it_max) && !_crossflow_diverged)
   {
     P_it += 1;
     temperature_converged = true;
     _pressure_fixed_point_error = 0.0;
     _console << "Solving Outer Iteration : " << P_it << std::endl;
     const auto P_old = saveValues(*_P_soln, 0, _n_cells);
-    for (unsigned int iblock = 0; iblock < _n_blocks; iblock++)
+    for (unsigned int iblock = 0; iblock < _n_blocks && !_crossflow_diverged; iblock++)
     {
       int last_level = (iblock + 1) * _block_size;
       int first_level = iblock * _block_size + 1;
@@ -2877,7 +2890,7 @@ SubChannel1PhaseProblem::externalSolve()
       _console << "Solving Block: " << iblock << " From first level: " << first_level
                << " to last level: " << last_level << std::endl;
 
-      while (T_block_error > _T_tol && T_it < _T_maxit)
+      while (T_block_error > _T_tol && T_it < _T_maxit && !_crossflow_diverged)
       {
         if (processor_id() == 0)
         {
@@ -2890,6 +2903,8 @@ SubChannel1PhaseProblem::externalSolve()
             V("Done with main solve.");
           }
         }
+        if (_crossflow_diverged)
+          break;
 
         // A value of one preserves the original ordering by refreshing the flow solution before
         // every thermal update. Larger values opt into lagging flow during thermal subcycles.
@@ -2951,6 +2966,13 @@ SubChannel1PhaseProblem::externalSolve()
     _console << "P_error :" << P_error << std::endl;
     V("Iteration:  " + std::to_string(P_it));
     V("Maximum iterations: " + std::to_string(P_it_max));
+  }
+  // The crossflow state is unusable; report the timestep as failed and skip all of the
+  // downstream post-processing below, which assumes a completed solve
+  if (_crossflow_diverged)
+  {
+    _converged = false;
+    return;
   }
   // Cache only the final iteration status. Earlier outer iterations may fail their thermal
   // tolerance and subsequently recover.
